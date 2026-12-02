@@ -59,6 +59,8 @@ main{flex:1;min-height:0;overflow:auto;-webkit-overflow-scrolling:touch}
 .score .pg{border-bottom:1px solid #e6e2d8}
 .score svg{width:100%;height:auto;display:block}
 .score rect.hl{fill:transparent}
+.score{touch-action:pan-y}
+.score g.measure.sel rect.hl{fill:rgba(40,110,220,.08);stroke:rgba(40,110,220,.45);stroke-width:2;stroke-dasharray:8 6}
 .score g.measure.loop rect.hl{fill:var(--loop)}
 .score g.measure.now rect.hl{fill:rgba(217,121,31,.32)}
 .score g.measure.pick rect.hl{fill:rgba(40,110,220,.30)}
@@ -267,7 +269,7 @@ function drawSong() {
     + '<div class="row" style="margin-top:8px"><button id="loop" aria-pressed="false">Loop</button><button id="pick">Tap two bars</button><button id="clear">Clear</button></div><div class="hint" id="pickmsg" style="margin-top:6px"></div></div>'
     + '<div class="more">' + markersHtml() + loopsHtml()
     + '<div class="card"><h4>This song</h4><div class="hint">' + esc([S.info.key, S.info.bpm ? Math.round(S.info.bpm) + " BPM" : "", S.info.beats_per_bar ? S.info.beats_per_bar + " beats a bar" : "", S.info.seconds ? mmss(S.info.seconds) : ""].filter(Boolean).join(" · ")) + '</div>'
-    + '<div class="hint" style="margin-top:4px">Made on telstar ' + esc(S.info.made || "") + '. Tap a bar to play from it.</div></div></div></div></div>';
+    + '<div class="hint" style="margin-top:4px">Made on telstar ' + esc(S.info.made || "") + '. Tap a bar to play from it and choose it; slide sideways across bars to choose several; then Loop.</div></div></div></div></div>';
   const box = $("score");
   S.pages.forEach(svgText => {
     const d = document.createElement("div"); d.className = "pg"; d.innerHTML = svgText;   // Score Maker's own drawing of the score
@@ -281,7 +283,22 @@ function drawSong() {
     try { const bb = g.getBBox(), r = document.createElementNS("http://www.w3.org/2000/svg", "rect"), pad = bb.height * .12;
       r.setAttribute("class", "hl"); r.setAttribute("x", bb.x); r.setAttribute("y", bb.y - pad); r.setAttribute("width", bb.width); r.setAttribute("height", bb.height + 2 * pad); g.insertBefore(r, g.firstChild); } catch (e) {}
   });
-  box.addEventListener("click", e => { const g = e.target.closest && e.target.closest("g.measure"); if (g) tapBar(+g.dataset.bar); });
+  /* a tap chooses a bar; a sideways drag across bars chooses several (then Loop loops them) */
+  const barUnder = (x, y) => { const el = document.elementFromPoint(x, y), g = el && el.closest && el.closest("g.measure"); return g ? +g.dataset.bar : null; };
+  box.addEventListener("pointerdown", e => { const i = barUnder(e.clientX, e.clientY); S.drag = i == null || S.pick !== null ? null : {start: i, cur: i, moved: false}; });
+  box.addEventListener("pointermove", e => {
+    if (!S.drag) return; const i = barUnder(e.clientX, e.clientY);
+    if (i == null || i === S.drag.cur) return;
+    S.drag.cur = i; S.drag.moved = true; const f = S.info.bars.first;
+    S.from = Math.min(S.drag.start, i) + f; S.to = Math.max(S.drag.start, i) + f; drawLoopUi();
+  });
+  box.addEventListener("pointercancel", () => { S.drag = null; });
+  box.addEventListener("pointerup", () => {
+    const d = S.drag; S.drag = null; if (!d || !d.moved) return;
+    S.noClick = true; setTimeout(() => { S.noClick = false; }, 400);
+    setLoop(S.from, S.to, S.loop); seekBar(S.from - S.info.bars.first);
+  });
+  box.addEventListener("click", e => { if (S.noClick) return; const g = e.target.closest && e.target.closest("g.measure"); if (g) tapBar(+g.dataset.bar); });
   $("play").onclick = () => { if (audio.paused) { if (S.loop && S.from != null) { const lt = loopTimes(); if (audio.currentTime < lt[0] || audio.currentTime >= lt[1]) audio.currentTime = lt[0]; } audio.play().catch(e => msg(e.message)); } else audio.pause(); };
   $("start").onclick = () => { audio.currentTime = S.loop && S.from != null ? loopTimes()[0] : 0; highlight(true); };
   $("sound").onchange = e => { S.sound = e.target.value; saveState(); loadSound(S.sound, audio.currentTime || 0, !audio.paused); };
@@ -352,7 +369,9 @@ function drawLoopUi() {
   $("pick").classList.toggle("on", S.pick !== null);
   $("pickmsg").textContent = S.pick === null ? "" : S.pick < 0 ? "Tap the first bar of the loop." : "Now tap the last bar.";
   const f = S.info.bars ? S.info.bars.first : 1;
-  S.measures.forEach((g, i) => { const b = i + f; g.classList.toggle("loop", S.loop && S.from != null && b >= S.from && b <= S.to); g.classList.toggle("pick", S.pick !== null && S.pick >= 0 && i === S.pick); });
+  S.measures.forEach((g, i) => { const b = i + f, inside = S.from != null && b >= S.from && b <= S.to;
+    g.classList.toggle("loop", S.loop && inside); g.classList.toggle("sel", !S.loop && inside && S.pick === null);
+    g.classList.toggle("pick", S.pick !== null && S.pick >= 0 && i === S.pick); });
 }
 function tapBar(i) {
   if (!S.info.bars) return;
@@ -361,7 +380,8 @@ function tapBar(i) {
     if (S.pick < 0) { S.pick = i; drawLoopUi(); return; }
     const a = Math.min(S.pick, i), z = Math.max(S.pick, i); S.pick = null; setLoop(a + f, z + f, true); seekBar(a); return;
   }
-  if (S.loop && (i + f < S.from || i + f > S.to)) setLoop(S.from, S.to, false);
+  if (S.loop && S.from != null && i + f >= S.from && i + f <= S.to) { seekBar(i); return; }   // inside the loop: play from there
+  setLoop(i + f, i + f, false);              // otherwise this bar is chosen: Loop loops it
   seekBar(i);
 }
 function seekBar(i) { const st = S.info.bars.starts; audio.currentTime = Math.max(0, st[Math.max(0, Math.min(i, S.info.bars.count - 1))]); highlight(true); }
